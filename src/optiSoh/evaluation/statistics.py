@@ -66,7 +66,7 @@ def _run_wilcoxon(
     return stat_val, float(np.clip(p_val, 0.0, 1.0))
 
 
-def test_confirmatory_h1(
+def evaluate_confirmatory_h1(
     coopt_cell_rmses: Sequence[float] | np.ndarray,
     baseline_cell_rmses: Sequence[float] | np.ndarray,
     alpha: float = 0.05,
@@ -194,3 +194,6 @@ def friedman_omnibus_test(
         "f_f": f_f,
         "p_value": p_value,
     }
+
+
+run_confirmatory_h1 = evaluate_confirmatory_h1
