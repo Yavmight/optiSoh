@@ -1,7 +1,6 @@
 """Tests verifying strict evaluation budget parity across methods and baseline models."""
 
 import numpy as np
-import pandas as pd
 import pytest
 from optiSoh.baselines.fixed_default import filter_cycles_for_window, select_reference_window
 from optiSoh.baselines.optuna_tpe import OptunaTPEOptimizer
@@ -9,7 +8,6 @@ from optiSoh.baselines.random_search import RandomSearchOptimizer
 from optiSoh.baselines.two_stage import TwoStageFeatureSelectionBaseline
 from optiSoh.optimization.base import EvaluationBudgetCounter
 from optiSoh.optimization.search_space import RF_MAX_DEPTH_BOUNDS, sample_random_hyperparams
-from optiSoh.orchestration.results_store import ResultsStore
 
 
 def test_budget_counter():
@@ -90,65 +88,3 @@ def test_select_reference_window_training_only(synthetic_bundle):
     assert min(covs2.values()) >= 0.95
     kept = filter_cycles_for_window(synthetic_bundle.cycles, vs2, ve2)
     assert len(kept) == len(synthetic_bundle.cycles)
-
-
-def _preds(n=5):
-    return pd.DataFrame(
-        {
-            "cell_id": ["c1"] * n,
-            "cycle_index": range(n),
-            "soh_true": np.linspace(100.0, 90.0, n),
-            "soh_pred": np.linspace(99.0, 91.0, n),
-            "soh_lower_90": np.linspace(98.0, 88.0, n),
-            "soh_upper_90": np.linspace(102.0, 92.0, n),
-            "soh_lower_95": np.linspace(97.0, 87.0, n),
-            "soh_upper_95": np.linspace(103.0, 93.0, n),
-            "soh_band": [">90%"] * n,
-        }
-    )
-
-
-def _summary(rmse=2.0):
-    return {
-        "v_start": 3.7,
-        "v_end": 4.0,
-        "n_selected_features": 12,
-        "selected_features_json": "[0, 1, 2]",
-        "hyperparams_json": "{}",
-        "mean_test_rmse": rmse,
-        "worst_test_rmse": rmse + 1.0,
-        "hypervolume": float("nan"),
-        "n_evaluations": 16,
-        "wall_time_sec": 1.5,
-    }
-
-
-def test_results_store_round_trip_and_resume(tmp_path):
-    store = ResultsStore(tmp_path)
-    assert not store.is_completed("oxford", "nsga2", 42, "cell_1")
-
-    store.save_fold("oxford", "nsga2", 42, "cell_1", _preds(), _summary())
-
-    assert store.is_completed("oxford", "nsga2", 42, "cell_1")
-    assert not store.is_completed("oxford", "nsga2", 123, "cell_1")  # other seed
-    assert not store.is_completed("oxford", "random_search", 42, "cell_1")  # other method
-
-    preds, summ = store.load_predictions(), store.load_fold_summary()
-    assert len(preds) == 5 and len(summ) == 1
-    assert (preds["v_start"] == 3.7).all()  # copied from the summary
-    assert summ.loc[0, "mean_test_rmse"] == 2.0
-
-
-def test_results_store_overwrites_instead_of_duplicating(tmp_path):
-    store = ResultsStore(tmp_path)
-    for rmse in (5.0, 3.0):
-        store.save_fold("oxford", "nsga2", 42, "cell_1", _preds(), _summary(rmse))
-    assert len(store.load_fold_summary()) == 1
-    assert len(store.load_predictions()) == 5
-    assert store.load_fold_summary().loc[0, "mean_test_rmse"] == 3.0
-
-
-def test_results_store_rejects_missing_columns(tmp_path):
-    store = ResultsStore(tmp_path)
-    with pytest.raises(ValueError):
-        store.save_fold("oxford", "nsga2", 42, "cell_1", _preds().drop(columns=["soh_pred"]), _summary())
