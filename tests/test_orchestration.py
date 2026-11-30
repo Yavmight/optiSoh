@@ -8,7 +8,13 @@ from optiSoh.contracts.synthetic import generate_synthetic_battery_dataset
 from optiSoh.features.window_cache import WindowFeatureCache
 from optiSoh.optimization.base import EvaluationBudgetCounter
 from optiSoh.orchestration.results_store import ResultsStore
-from optiSoh.orchestration.runner import make_inner_fitness_fn, snap_window
+from optiSoh.orchestration.runner import (
+    ExperimentRunner,
+    make_inner_fitness_fn,
+    snap_window,
+    soh_band_labels,
+    summarize_pareto,
+)
 
 
 def _preds(n=5):
@@ -141,3 +147,118 @@ def test_fitness_works_as_optimizer_callback_within_budget(synthetic_setup):
     assert result["evaluations"] == 3 and len(result["history"]) == 3
     for item in result["history"]:
         assert np.asarray(item["costs"]).shape == (4,)
+
+
+_METHODS = ["nsga2", "random_search", "lasso_tuned", "fixed_default"]
+_REQUIRED_SUMMARY = [
+    "dataset",
+    "method",
+    "seed",
+    "outer_fold",
+    "v_start",
+    "v_end",
+    "n_selected_features",
+    "selected_features_json",
+    "hyperparams_json",
+    "mean_test_rmse",
+    "worst_test_rmse",
+    "hypervolume",
+    "n_evaluations",
+    "wall_time_sec",
+]
+
+
+@pytest.fixture(scope="module")
+def small_run(tmp_path_factory):
+    cycles = generate_synthetic_battery_dataset(n_cells=4, cycles_per_cell=20).cycles
+    store = ResultsStore(tmp_path_factory.mktemp("run"))
+    runner = ExperimentRunner(
+        "synthetic",
+        cycles,
+        WindowFeatureCache(enable_disk=False),
+        store,
+        methods=_METHODS,
+        seeds=[0],
+        budget=4,
+        pop_size=4,
+        max_folds=1,
+    )
+    runner.run_all()
+    return runner, store
+
+
+def test_runner_saves_one_summary_row_per_method(small_run):
+    _, store = small_run
+    summ = store.load_fold_summary()
+    assert sorted(summ["method"]) == sorted(_METHODS)
+    for col in _REQUIRED_SUMMARY:
+        assert col in summ.columns
+    assert (summ["v_end"] - summ["v_start"] >= 0.15 - 1e-9).all()
+    assert summ["n_selected_features"].between(1, 42).all()
+    assert (summ["n_evaluations"] <= 4).all()
+
+
+def test_runner_method_specific_summary_fields(small_run):
+    _, store = small_run
+    summ = store.load_fold_summary().set_index("method")
+    assert summ.loc["fixed_default", "n_selected_features"] == 42
+    assert summ.loc["fixed_default", "n_evaluations"] == 0
+    assert np.isnan(summ.loc["fixed_default", "hypervolume"])
+    assert np.isnan(summ.loc["lasso_tuned", "hypervolume"])
+    assert summ.loc["nsga2", "hypervolume"] >= 0.0
+
+
+def test_runner_predictions_are_complete_and_intervals_nest(small_run):
+    _, store = small_run
+    preds = store.load_predictions()
+    assert set(preds["method"]) == set(_METHODS)
+    assert preds[["soh_true", "soh_pred", "soh_lower_90", "soh_upper_95"]].notna().all().all()
+    assert (preds["soh_lower_90"] <= preds["soh_pred"]).all() and (preds["soh_pred"] <= preds["soh_upper_90"]).all()
+    assert (
+        (preds["soh_upper_95"] - preds["soh_lower_95"]) >= (preds["soh_upper_90"] - preds["soh_lower_90"]) - 1e-9
+    ).all()
+    assert set(preds["soh_band"]) <= {">90%", "80-90%", "<80%"}
+    # one held-out cell per method in leave-one-cell-out
+    assert preds.groupby("method")["cell_id"].nunique().eq(1).all()
+
+
+def test_runner_resumes_without_recomputing(small_run):
+    runner, store = small_run
+    before = store.load_fold_summary().sort_values("method").reset_index(drop=True)
+    runner.run_all()  # every job is already complete
+    after = store.load_fold_summary().sort_values("method").reset_index(drop=True)
+    assert len(after) == len(before)
+    assert np.array_equal(before["wall_time_sec"].to_numpy(), after["wall_time_sec"].to_numpy())
+
+
+def test_runner_skips_unimplemented_methods(tmp_path):
+    cycles = generate_synthetic_battery_dataset(n_cells=4, cycles_per_cell=20).cycles
+    store = ResultsStore(tmp_path)
+    ExperimentRunner(
+        "synthetic",
+        cycles,
+        WindowFeatureCache(enable_disk=False),
+        store,
+        methods=["nsga3", "fixed_default"],
+        seeds=[0],
+        budget=2,
+        max_folds=1,
+    ).run_all()
+    assert list(store.load_fold_summary()["method"]) == ["fixed_default"]
+
+
+def test_soh_band_labels_cutoffs():
+    assert list(soh_band_labels([95.0, 90.0, 85.0, 80.0, 79.9])) == [">90%", "80-90%", "80-90%", "80-90%", "<80%"]
+
+
+def test_summarize_pareto_returns_feasible_non_dominated_front_and_a_history_candidate():
+    history = [
+        {"candidate": {"id": 0}, "costs": np.array([3.0, 4.0, 0.5, 0.5])},
+        {"candidate": {"id": 1}, "costs": np.array([2.0, 3.0, 0.6, 0.4])},
+        {"candidate": {"id": 2}, "costs": np.array([4.0, 5.0, 0.9, 0.9])},  # dominated
+        {"candidate": {"id": 3}, "costs": np.array([100.0, 100.0, 1.2, 1.2])},  # infeasible penalty
+    ]
+    best, front = summarize_pareto(history)
+    assert best["id"] in (0, 1)
+    assert front.shape[1] == 4 and np.all(front[:, 0] < 100.0)
+    assert not any(np.array_equal(row, history[2]["costs"]) for row in front)
