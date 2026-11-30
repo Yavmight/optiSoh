@@ -3,11 +3,18 @@
 import numpy as np
 import pytest
 from optiSoh.baselines.fixed_default import filter_cycles_for_window, select_reference_window
+from optiSoh.baselines.hyperparam_tuning import tune_hyperparameters
 from optiSoh.baselines.optuna_tpe import OptunaTPEOptimizer
 from optiSoh.baselines.random_search import RandomSearchOptimizer
 from optiSoh.baselines.two_stage import TwoStageFeatureSelectionBaseline
 from optiSoh.optimization.base import EvaluationBudgetCounter
-from optiSoh.optimization.search_space import RF_MAX_DEPTH_BOUNDS, sample_random_hyperparams
+from optiSoh.optimization.search_space import (
+    RF_MAX_DEPTH_BOUNDS,
+    RF_N_ESTIMATORS_CHOICES,
+    SVR_C_BOUNDS,
+    XGB_LR_BOUNDS,
+    sample_random_hyperparams,
+)
 
 
 def test_budget_counter():
@@ -88,3 +95,29 @@ def test_select_reference_window_training_only(synthetic_bundle):
     assert min(covs2.values()) >= 0.95
     kept = filter_cycles_for_window(synthetic_bundle.cycles, vs2, ve2)
     assert len(kept) == len(synthetic_bundle.cycles)
+
+
+def _toy_objective(hp):
+    return (np.log10(hp["svr_c"]) - 1.0) ** 2 + hp["xgb_learning_rate"] + 0.01 * hp["rf_max_depth"]
+
+
+def test_tune_hyperparameters_uses_exact_budget_and_stays_in_bounds():
+    calls = []
+
+    def counting(hp):
+        calls.append(hp)
+        return _toy_objective(hp)
+
+    best, n_eval = tune_hyperparameters(counting, EvaluationBudgetCounter(10), seed=0)
+    assert n_eval == 10 and len(calls) == 10
+    assert SVR_C_BOUNDS[0] <= best["svr_c"] <= SVR_C_BOUNDS[1]
+    assert best["rf_n_estimators"] in RF_N_ESTIMATORS_CHOICES
+    assert RF_MAX_DEPTH_BOUNDS[0] <= best["rf_max_depth"] <= RF_MAX_DEPTH_BOUNDS[1]
+    assert XGB_LR_BOUNDS[0] <= best["xgb_learning_rate"] <= XGB_LR_BOUNDS[1]
+
+
+def test_tune_hyperparameters_is_reproducible_and_handles_empty_budget():
+    a, _ = tune_hyperparameters(_toy_objective, EvaluationBudgetCounter(8), seed=3)
+    b, _ = tune_hyperparameters(_toy_objective, EvaluationBudgetCounter(8), seed=3)
+    assert a == b
+    assert tune_hyperparameters(_toy_objective, EvaluationBudgetCounter(0), seed=3) == ({}, 0)
