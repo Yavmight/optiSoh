@@ -1,6 +1,10 @@
 """Tests for Pareto knee selection, coverage guards, and optimizers."""
 
 import numpy as np
+from optiSoh.optimization.indicators import (
+    compute_hypervolume,
+    compute_pareto_spread,
+)
 from optiSoh.optimization.knee import select_guarded_knee_point
 from optiSoh.optimization.objectives import (
     check_window_coverage,
@@ -54,3 +58,33 @@ def test_check_window_coverage_rejects_ohmic_rebound_window(synthetic_bundle):
     assert min_360 < 0.60
     assert ok_390 is True
     assert min_390 == 1.0
+
+    # Hypervolume tests
+
+
+REF = np.array([15.0, 25.0, 1.0, 1.0])
+
+
+def test_hypervolume_zero_on_infeasible_only_front():
+    penalty_front = np.array([[100.0, 100.0, 1.2, 1.2]])
+    assert compute_hypervolume(penalty_front, REF) == 0.0
+    assert compute_hypervolume(np.empty((0, 4)), REF) == 0.0
+
+
+def test_hypervolume_increases_with_dominating_point():
+    base = np.array([[5.0, 8.0, 0.5, 0.5]])
+    better = np.vstack([base, [4.0, 7.0, 0.4, 0.4]])  # dominates `base`
+    assert compute_hypervolume(better, REF) > compute_hypervolume(base, REF) > 0.0
+
+
+def test_hypervolume_ignores_penalty_rows_in_mixed_front():
+    good = np.array([[5.0, 8.0, 0.5, 0.5]])
+    mixed = np.vstack([good, [100.0, 100.0, 1.2, 1.2]])
+    assert compute_hypervolume(mixed, REF) == compute_hypervolume(good, REF)
+
+    # Pareto Spread Tests
+
+
+def test_pareto_spread_basic():
+    assert compute_pareto_spread(np.array([[1.0, 2.0, 0.1, 0.1]])) == 0.0
+    assert compute_pareto_spread(np.array([[1.0, 2.0, 0.1, 0.1], [2.0, 1.0, 0.2, 0.3]])) > 0.0
