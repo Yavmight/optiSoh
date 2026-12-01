@@ -28,6 +28,7 @@ ENV/
 # IDEs & Editors
 .idea/
 .vscode/
+.vs/
 *.swp
 *.swo
 
