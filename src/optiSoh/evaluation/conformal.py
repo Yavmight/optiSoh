@@ -52,15 +52,23 @@ class CellGroupedConformalInterval:
             cells_arr = np.asarray(cell_indices)
             if len(cells_arr) != n:
                 raise ValueError("cell_indices must match length of y_true and y_pred.")
-            unique_cells = np.unique(cells_arr)
+            unique_cells, counts = np.unique(cells_arr, return_counts=True)
             if len(unique_cells) > 1:
-                cell_qs = []
-                for cell in unique_cells:
-                    cell_res = residuals[cells_arr == cell]
-                    n_c = len(cell_res)
-                    p_c = min(1.0, (1.0 - self.alpha) * (1.0 + 1.0 / n_c))
-                    cell_qs.append(float(np.quantile(cell_res, p_c)))
-                self.q_val = float(np.quantile(cell_qs, min(1.0, 1.0 - self.alpha)))
+                # Cell-balanced empirical CDF conformal quantile: each cell receives equal mass 1/G
+                # (prevents high-cycle cells from dominating and avoids nested quantile-of-quantile inflation)
+                inv_counts = {cid: 1.0 / cnt for cid, cnt in zip(unique_cells, counts)}
+                weights = np.array([inv_counts[c] for c in cells_arr], dtype=float)
+                weights /= np.sum(weights)
+
+                n_eff = max(1.0, 1.0 / float(np.sum(weights**2)))
+                p_target = min(1.0, (1.0 - self.alpha) * (1.0 + 1.0 / n_eff))
+
+                order = np.argsort(residuals, kind="mergesort")
+                sorted_res = residuals[order]
+                cum_weights = np.cumsum(weights[order])
+                idx = int(np.searchsorted(cum_weights, p_target - 1e-12, side="left"))
+                idx = min(idx, n - 1)
+                self.q_val = float(sorted_res[idx])
                 return self
 
         p = min(1.0, (1.0 - self.alpha) * (1.0 + 1.0 / n))

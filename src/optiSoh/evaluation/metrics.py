@@ -87,10 +87,11 @@ def compute_soh_band_metrics(
     if len(y_true_arr) != len(y_pred_arr):
         raise ValueError("y_true and y_pred must have the same length.")
 
+    eol_int = int(round(float(eol_threshold)))
     band_masks = {
         ">90%": y_true_arr > 90.0,
-        "80-90%": (y_true_arr >= eol_threshold) & (y_true_arr <= 90.0),
-        "<80%": y_true_arr < eol_threshold,
+        f"{eol_int}-90%": (y_true_arr >= eol_threshold) & (y_true_arr <= 90.0),
+        f"<{eol_int}%": y_true_arr < eol_threshold,
     }
 
     bands: dict = {}
