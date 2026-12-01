@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import pickle
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from itertools import islice
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -19,8 +23,10 @@ from optiSoh.baselines.optuna_tpe import OptunaTPEOptimizer
 from optiSoh.baselines.random_search import RandomSearchOptimizer
 from optiSoh.baselines.shap_rfe_tuned import create_shap_baseline
 from optiSoh.contracts.constants import WINDOW_END_MAX, WINDOW_MIN_WIDTH
+from optiSoh.contracts.synthetic import generate_synthetic_battery_dataset
 from optiSoh.evaluation.conformal import CellGroupedConformalInterval, evaluate_conformal_intervals
 from optiSoh.evaluation.metrics import compute_per_cell_metrics
+from optiSoh.features.window_cache import WindowFeatureCache
 from optiSoh.models.complexity import compute_model_complexity
 from optiSoh.models.stacked_ensemble import StackedSOHRegressor
 from optiSoh.optimization.base import EvaluationBudgetCounter
@@ -194,6 +200,47 @@ def inner_oof_predictions(X, y, cells, feature_mask, hyperparams, seed, n_inner_
     return np.concatenate(ys), np.concatenate(preds), np.concatenate(cs)
 
 
+def load_synthetic_cycles(n_cells: int = 4, cycles_per_cell: int = 30):
+    """Picklable loader for smoke runs."""
+    return generate_synthetic_battery_dataset(n_cells=n_cells, cycles_per_cell=cycles_per_cell).cycles
+
+
+def load_processed_cycles(pkl_path: str):
+    """Picklable loader for a processed DatasetBundle (.pkl)."""
+    with open(pkl_path, "rb") as f:
+        return pickle.load(f).cycles
+
+
+# Per-worker-process cache: each worker loads a dataset once, however many jobs it runs
+_WORKER_CONTEXTS: Dict[tuple, tuple] = {}
+
+
+def _worker_context(dataset_name, cycles_loader, cache_dir):
+    key = (dataset_name, cache_dir)
+    if key not in _WORKER_CONTEXTS:
+        cycles = list(cycles_loader())
+        cache = WindowFeatureCache(cache_dir=Path(cache_dir) if cache_dir else None, enable_disk=cache_dir is not None)
+        _WORKER_CONTEXTS[key] = (cycles, cache)
+    return _WORKER_CONTEXTS[key]
+
+
+def _compute_job_in_worker(payload: dict):
+    """Entry point executed inside a worker process. Returns (predictions_df, summary_dict)."""
+    cycles, cache = _worker_context(payload["dataset_name"], payload["cycles_loader"], payload["cache_dir"])
+    runner = ExperimentRunner(
+        payload["dataset_name"],
+        cycles,
+        cache,
+        store=None,
+        methods=[payload["method"]],
+        seeds=[payload["seed"]],
+        budget=payload["budget"],
+        pop_size=payload["pop_size"],
+        n_inner_splits=payload["n_inner_splits"],
+    )
+    return runner.compute_job(payload["method"], payload["seed"], payload["train_cells"], payload["test_cells"])
+
+
 class ExperimentRunner:
     """Runs every (outer fold x seed x method) job for one dataset, saving after each job."""
 
@@ -202,16 +249,21 @@ class ExperimentRunner:
         dataset_name: str,
         cycles: Sequence,
         cache,
-        store: ResultsStore,
+        store: Optional[ResultsStore],
         methods: Sequence[str],
         seeds: Sequence[int],
         budget: int,
         pop_size: int = 40,
         max_folds: Optional[int] = None,
         n_inner_splits: int = 4,
+        n_jobs: int = 1,
+        cycles_loader: Optional[Callable[[], Sequence]] = None,
+        cache_dir: Optional[str] = None,
     ):
         if budget < 1:
             raise ValueError("budget must be >= 1")
+        if n_jobs != 1 and cycles_loader is None:
+            raise ValueError("n_jobs != 1 requires a picklable cycles_loader (workers load the dataset themselves)")
         self.dataset_name = dataset_name
         self.cycles = list(cycles)
         self.cache = cache
@@ -222,6 +274,9 @@ class ExperimentRunner:
         self.pop_size = pop_size
         self.max_folds = max_folds
         self.n_inner_splits = n_inner_splits
+        self.n_jobs = n_jobs
+        self.cycles_loader = cycles_loader
+        self.cache_dir = cache_dir
         self.cell_ids = sorted({c.cell_id for c in self.cycles})
         self.logger = setup_logger("runner")
 
@@ -245,29 +300,109 @@ class ExperimentRunner:
     # ---- main loop -----------------------------------------------------
     def run_all(self) -> None:
         methods = self._validated_methods()
+        jobs = self._pending_jobs(methods)
+        if not jobs:
+            self.logger.info(f"[{self.dataset_name}] nothing to run: all jobs are already complete")
+            return
+
+        if self.n_jobs < 0:
+            n_cpu = max(1, (os.cpu_count() or 1) + 1 + self.n_jobs)  # -1 = all cores, -2 = all but one, ...
+        else:
+            n_cpu = self.n_jobs
+
+        workers = max(1, min(n_cpu, len(jobs)))
+        self.logger.info(f"[{self.dataset_name}] {len(jobs)} job(s) to run on {workers} worker(s)")
+        if workers == 1:
+            self._run_sequential(jobs)
+        else:
+            self._run_parallel(jobs, workers)
+
+    def _pending_jobs(self, methods: List[str]) -> List[Dict[str, Any]]:
+        jobs = []
         for train_cells, test_cells, fold_id in self._outer_folds():
             for seed in self.seeds:
-                pending = [m for m in methods if not self.store.is_completed(self.dataset_name, m, seed, fold_id)]
-                if not pending:
-                    self.logger.info(f"[{self.dataset_name}] fold {fold_id} seed {seed}: already complete, skipping")
-                    continue
-                # One fitness function per (fold, seed), shared by every method => identical inner folds
-                fitness_fn = make_inner_fitness_fn(
-                    self.cycles, train_cells, self.cache, seed=seed, n_inner_splits=self.n_inner_splits
-                )
-                for method in pending:
-                    self._run_job(method, seed, fold_id, train_cells, test_cells, fitness_fn)
+                for method in methods:
+                    if self.store.is_completed(self.dataset_name, method, seed, fold_id):
+                        continue
+                    jobs.append(
+                        {
+                            "method": method,
+                            "seed": seed,
+                            "fold_id": fold_id,
+                            "train_cells": train_cells,
+                            "test_cells": test_cells,
+                        }
+                    )
+        return jobs
 
-    def _run_job(self, method, seed, fold_id, train_cells, test_cells, fitness_fn) -> None:
+    def _run_sequential(self, jobs) -> None:
+        fitness_key, fitness_fn = None, None
+        for job in jobs:
+            key = (job["fold_id"], job["seed"])
+            if key != fitness_key:  # jobs are ordered fold -> seed -> method, so this is built once per (fold, seed)
+                fitness_fn = make_inner_fitness_fn(
+                    self.cycles, job["train_cells"], self.cache, seed=job["seed"], n_inner_splits=self.n_inner_splits
+                )
+                fitness_key = key
+            preds, summary = self.compute_job(
+                job["method"], job["seed"], job["train_cells"], job["test_cells"], fitness_fn
+            )
+            self._save_job(job, preds, summary)
+
+    def _run_parallel(self, jobs, workers: int) -> None:
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            os.environ.setdefault(var, "1")  # inherited by the workers: no (workers x cores) thread oversubscription
+        failures = []
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_compute_job_in_worker, self._payload(job)): job for job in jobs}
+            for future in as_completed(futures):
+                job = futures[future]
+                try:
+                    preds, summary = future.result()
+                except Exception as exc:  # keep the long run alive; this job is retried on the next run
+                    self.logger.error(
+                        f"[{self.dataset_name}] FAILED fold {job['fold_id']} seed {job['seed']} {job['method']}: {exc!r}"
+                    )
+                    failures.append(job)
+                    continue
+                self._save_job(job, preds, summary)  # only the parent process writes results
+        if failures:
+            raise RuntimeError(f"{len(failures)} job(s) failed; re-run the same command to retry only those.")
+
+    def _payload(self, job) -> Dict[str, Any]:
+        return {
+            "dataset_name": self.dataset_name,
+            "cycles_loader": self.cycles_loader,
+            "cache_dir": self.cache_dir,
+            "budget": self.budget,
+            "pop_size": self.pop_size,
+            "n_inner_splits": self.n_inner_splits,
+            "method": job["method"],
+            "seed": job["seed"],
+            "train_cells": job["train_cells"],
+            "test_cells": job["test_cells"],
+        }
+
+    def compute_job(self, method, seed, train_cells, test_cells, fitness_fn=None):
+        """Pure computation for one job (no saving): returns (predictions_df, summary_dict)."""
         t0 = time.perf_counter()
+        if fitness_fn is None:
+            fitness_fn = make_inner_fitness_fn(
+                self.cycles, train_cells, self.cache, seed=seed, n_inner_splits=self.n_inner_splits
+            )
         config = self._select_configuration(method, seed, train_cells, fitness_fn)
         preds, summary = self._evaluate_on_test(config, seed, train_cells, test_cells)
         summary["hypervolume"] = config["hypervolume"]
         summary["n_evaluations"] = config["n_evaluations"]
         summary["wall_time_sec"] = time.perf_counter() - t0
-        self.store.save_fold(self.dataset_name, method, seed, fold_id, preds, summary)
+        if self.cache.enable_disk:
+            self.cache.clear()  # release RAM; the on-disk copy is untouched
+        return preds, summary
+
+    def _save_job(self, job, preds, summary) -> None:
+        self.store.save_fold(self.dataset_name, job["method"], job["seed"], job["fold_id"], preds, summary)
         self.logger.info(
-            f"[{self.dataset_name}] fold {fold_id} seed {seed} {method}: "
+            f"[{self.dataset_name}] fold {job['fold_id']} seed {job['seed']} {job['method']}: "
             f"RMSE={summary['mean_test_rmse']:.3f} window=[{summary['v_start']:.2f}, {summary['v_end']:.2f}] "
             f"features={summary['n_selected_features']} ({summary['wall_time_sec']:.0f}s)"
         )

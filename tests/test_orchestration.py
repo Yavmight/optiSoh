@@ -1,5 +1,7 @@
 """Tests for the orchestration layer: ResultsStore and the inner-CV fitness function."""
 
+from functools import partial
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,6 +12,7 @@ from optiSoh.optimization.base import EvaluationBudgetCounter
 from optiSoh.orchestration.results_store import ResultsStore
 from optiSoh.orchestration.runner import (
     ExperimentRunner,
+    load_synthetic_cycles,
     make_inner_fitness_fn,
     snap_window,
     soh_band_labels,
@@ -262,3 +265,44 @@ def test_summarize_pareto_returns_feasible_non_dominated_front_and_a_history_can
     assert best["id"] in (0, 1)
     assert front.shape[1] == 4 and np.all(front[:, 0] < 100.0)
     assert not any(np.array_equal(row, history[2]["costs"]) for row in front)
+
+
+def test_parallel_runner_matches_sequential_results(tmp_path):
+    loader = partial(load_synthetic_cycles, 4, 20)
+
+    def run(n_jobs, name):
+        store = ResultsStore(tmp_path / name)
+        ExperimentRunner(
+            "synthetic",
+            loader(),
+            WindowFeatureCache(enable_disk=False),
+            store,
+            methods=["fixed_default", "random_search"],
+            seeds=[0, 1],
+            budget=2,
+            pop_size=4,
+            max_folds=1,
+            n_jobs=n_jobs,
+            cycles_loader=loader,
+        ).run_all()
+        return store.load_fold_summary().sort_values(["method", "seed"]).reset_index(drop=True)
+
+    seq, par = run(1, "seq"), run(2, "par")
+    assert len(par) == 4
+    assert list(par["method"]) == list(seq["method"]) and list(par["seed"]) == list(seq["seed"])
+    assert par["mean_test_rmse"].to_numpy() == pytest.approx(seq["mean_test_rmse"].to_numpy(), rel=1e-4, abs=1e-6)
+
+
+def test_parallel_runner_requires_a_picklable_loader(tmp_path):
+    cycles = generate_synthetic_battery_dataset(n_cells=4, cycles_per_cell=20).cycles
+    with pytest.raises(ValueError):
+        ExperimentRunner(
+            "synthetic",
+            cycles,
+            WindowFeatureCache(enable_disk=False),
+            ResultsStore(tmp_path),
+            methods=["fixed_default"],
+            seeds=[0],
+            budget=2,
+            n_jobs=2,
+        )

@@ -1,13 +1,17 @@
 """CLI entrypoint for running smoke, loco, and transfer experiments."""
 
 import argparse
-import pickle
+from functools import partial
 from pathlib import Path
 
-from optiSoh.contracts.synthetic import generate_synthetic_battery_dataset
 from optiSoh.features.window_cache import WindowFeatureCache
 from optiSoh.orchestration.results_store import ResultsStore
-from optiSoh.orchestration.runner import SUPPORTED_METHODS, ExperimentRunner
+from optiSoh.orchestration.runner import (
+    SUPPORTED_METHODS,
+    ExperimentRunner,
+    load_processed_cycles,
+    load_synthetic_cycles,
+)
 from optiSoh.utils.config import load_experiment_config
 from optiSoh.utils.logging import setup_logger
 
@@ -29,6 +33,7 @@ def main() -> int:
     parser.add_argument("--methods", nargs="+", default=None)
     parser.add_argument("--pop-size", type=int, default=None)
     parser.add_argument("--max-folds", type=int, default=None)
+    parser.add_argument("--n-jobs", type=int, default=1, help="worker processes (-1 = all cores, -2 = all but one)")
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--processed-dir", default="data/processed")
     parser.add_argument("--cache-dir", default="data/cache")
@@ -45,14 +50,16 @@ def main() -> int:
     pop_size = _first(args.pop_size, cfg.get("population_size"), cfg["optimization"]["population_size"])
     methods = _first(args.methods, cfg.get("methods"), list(SUPPORTED_METHODS))
 
-    logger.info(f"mode={args.mode} budget={budget} seeds={seeds} pop_size={pop_size} methods={methods}")
+    logger.info(
+        f"mode={args.mode} budget={budget} seeds={seeds} pop_size={pop_size} n_jobs={args.n_jobs} methods={methods}"
+    )
 
     if args.mode == "smoke":
-        bundle = generate_synthetic_battery_dataset(n_cells=cfg["n_cells"], cycles_per_cell=cfg["cycles_per_cell"])
+        loader = partial(load_synthetic_cycles, cfg["n_cells"], cfg["cycles_per_cell"])
         store = ResultsStore(Path(_first(args.out_dir, "outputs/smoke")))  # never mixes with real results
         ExperimentRunner(
             "synthetic",
-            bundle.cycles,
+            loader(),
             WindowFeatureCache(enable_disk=False),
             store,
             methods,
@@ -60,26 +67,29 @@ def main() -> int:
             budget,
             pop_size=pop_size,
             max_folds=_first(args.max_folds, 1),
+            n_jobs=args.n_jobs,
+            cycles_loader=loader,
         ).run_all()
         logger.info("Smoke run finished.")
         return 0
 
     store = ResultsStore(Path(_first(args.out_dir, "outputs")))
     for name in _first(args.dataset, cfg["datasets"]):
-        pkl = Path(args.processed_dir) / f"{name}.pkl"
-        with open(pkl, "rb") as f:
-            bundle = pickle.load(f)
-        cache = WindowFeatureCache(cache_dir=Path(args.cache_dir) / name, enable_disk=True)
+        loader = partial(load_processed_cycles, str(Path(args.processed_dir) / f"{name}.pkl"))
+        cache_dir = Path(args.cache_dir) / name
         ExperimentRunner(
             name,
-            bundle.cycles,
-            cache,
+            loader(),
+            WindowFeatureCache(cache_dir=cache_dir, enable_disk=True),
             store,
             methods,
             seeds,
             budget,
             pop_size=pop_size,
             max_folds=args.max_folds,
+            n_jobs=args.n_jobs,
+            cycles_loader=loader,
+            cache_dir=str(cache_dir),
         ).run_all()
     logger.info("LOCO run finished.")
     return 0
