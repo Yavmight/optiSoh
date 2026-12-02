@@ -68,7 +68,7 @@ class TwoStageFeatureSelectionBaseline(BaseEstimator, RegressorMixin):
                     "to prevent cycle-level CV leakage unless allow_random_kfold=True."
                 )
 
-            lasso = LassoCV(cv=cv, random_state=self.random_state, max_iter=2000)
+            lasso = LassoCV(cv=cv, random_state=self.random_state, max_iter=2000, n_jobs=1)
             if sample_weight is not None:
                 lasso.fit(X, y, sample_weight=sample_weight)
             else:
@@ -84,7 +84,7 @@ class TwoStageFeatureSelectionBaseline(BaseEstimator, RegressorMixin):
 
         elif self.selector == "shap":
             # Fast tree-based feature selection using Random Forest importances as proxy
-            rf = RandomForestRegressor(n_estimators=50, max_depth=5, random_state=self.random_state)
+            rf = RandomForestRegressor(n_estimators=50, max_depth=5, n_jobs=1, random_state=self.random_state)
             rf.fit(X, y, sample_weight=sample_weight)
             return np.argsort(rf.feature_importances_)[::-1][:k]
 

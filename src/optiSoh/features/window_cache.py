@@ -1,7 +1,11 @@
 """Quantized 10 mV window feature cache for O(1) metaheuristic evaluation lookups."""
 
+import os
+import time
+import uuid
+from collections import OrderedDict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -46,14 +50,26 @@ class WindowFeatureCache:
         cache_dir: Optional[Path] = None,
         step_mv: int = WINDOW_QUANTIZATION_STEP_MV,
         enable_disk: bool = True,
+        max_memory_entries: Optional[int] = 96,
     ):
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.step_mv = step_mv
         self.enable_disk = enable_disk and (self.cache_dir is not None)
-        self.memory_cache: Dict[Tuple[int, int], CacheValue] = {}
+        self.max_memory_entries = max_memory_entries
+        self.memory_cache: OrderedDict[Tuple[int, int], CacheValue] = OrderedDict()
 
         if self.enable_disk and self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _remember_in_memory(self, key: Tuple[int, int], value: CacheValue) -> None:
+        """Insert or refresh an item in the bounded LRU memory cache."""
+        if self.max_memory_entries is not None and self.max_memory_entries <= 0:
+            return
+        if key in self.memory_cache:
+            self.memory_cache.move_to_end(key)
+        self.memory_cache[key] = value
+        while self.max_memory_entries is not None and len(self.memory_cache) > self.max_memory_entries:
+            self.memory_cache.popitem(last=False)
 
     def quantize(self, v_start: float, v_end: float) -> Tuple[int, int]:
         """Convert continuous voltages to integer millivolts on the quantized grid."""
@@ -71,35 +87,88 @@ class WindowFeatureCache:
             return None
         return self.cache_dir / f"window_{s}_{e}.npy"
 
+    @staticmethod
+    def _atomic_replace(tmp_path: Path, target_path: Path) -> None:
+        """Atomically publish tmp_path to target_path with Windows lock retry/cleanup."""
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.02 * (attempt + 1))
+                else:
+                    # Another worker already published the identical deterministic cache file
+                    if target_path.exists():
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return
+                    raise
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _save_bundle_npz(self, path: Path, bundle: FeatureMatrixBundle) -> None:
-        np.savez_compressed(
-            path,
-            X=np.asarray(bundle.X, dtype=np.float64),
-            y_soh=np.asarray(bundle.y_soh, dtype=np.float64),
-            cell_indices=np.asarray(bundle.cell_indices, dtype=str),
-            cycle_indices=np.asarray(bundle.cycle_indices, dtype=np.int64),
-            feature_names=np.asarray(bundle.feature_names, dtype=str),
-            v_start=np.array([bundle.window.v_start], dtype=np.float64),
-            v_end=np.array([bundle.window.v_end], dtype=np.float64),
-        )
+        tmp_path = path.with_name(f".tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}_{path.name}")
+        try:
+            np.savez_compressed(
+                tmp_path,
+                X=np.asarray(bundle.X, dtype=np.float64),
+                y_soh=np.asarray(bundle.y_soh, dtype=np.float64),
+                cell_indices=np.asarray(bundle.cell_indices, dtype=str),
+                cycle_indices=np.asarray(bundle.cycle_indices, dtype=np.int64),
+                feature_names=np.asarray(bundle.feature_names, dtype=str),
+                v_start=np.array([bundle.window.v_start], dtype=np.float64),
+                v_end=np.array([bundle.window.v_end], dtype=np.float64),
+            )
+            self._atomic_replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _save_array_npy(self, path: Path, value: np.ndarray) -> None:
+        tmp_path = path.with_name(f".tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}_{path.name}")
+        try:
+            np.save(tmp_path, value)
+            self._atomic_replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _load_bundle_npz(self, path: Path) -> FeatureMatrixBundle:
-        with np.load(path, allow_pickle=False) as data:
-            v_start = float(data["v_start"][0])
-            v_end = float(data["v_end"][0])
-            return FeatureMatrixBundle(
-                window=WindowQuery(v_start=v_start, v_end=v_end),
-                feature_names=[str(x) for x in data["feature_names"].tolist()],
-                X=np.asarray(data["X"], dtype=np.float64),
-                y_soh=np.asarray(data["y_soh"], dtype=np.float64),
-                cell_indices=np.asarray(data["cell_indices"], dtype=str),
-                cycle_indices=np.asarray(data["cycle_indices"], dtype=np.int64),
-            )
+        last_err: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                with np.load(path, allow_pickle=False) as data:
+                    v_start = float(data["v_start"][0])
+                    v_end = float(data["v_end"][0])
+                    return FeatureMatrixBundle(
+                        window=WindowQuery(v_start=v_start, v_end=v_end),
+                        feature_names=[str(x) for x in data["feature_names"].tolist()],
+                        X=np.asarray(data["X"], dtype=np.float64),
+                        y_soh=np.asarray(data["y_soh"], dtype=np.float64),
+                        cell_indices=np.asarray(data["cell_indices"], dtype=str),
+                        cycle_indices=np.asarray(data["cycle_indices"], dtype=np.int64),
+                    )
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.02 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
 
     def put(self, v_start: float, v_end: float, value: CacheValue) -> Tuple[int, int]:
         """Store FeatureMatrixBundle or raw ndarray into memory cache and optional disk cache."""
         key = self.quantize(v_start, v_end)
-        self.memory_cache[key] = value
+        self._remember_in_memory(key, value)
 
         if self.enable_disk:
             if isinstance(value, FeatureMatrixBundle):
@@ -108,22 +177,29 @@ class WindowFeatureCache:
                 if npz_p is not None:
                     self._save_bundle_npz(npz_p, value)
                 if npy_p is not None and npy_p.exists():
-                    npy_p.unlink()
+                    try:
+                        npy_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             else:
                 npy_p = self._array_disk_path(*key)
                 npz_p = self._bundle_disk_path(*key)
                 if npy_p is not None:
-                    np.save(npy_p, value)
+                    self._save_array_npy(npy_p, value)
                 if npz_p is not None and npz_p.exists():
-                    npz_p.unlink()
+                    try:
+                        npz_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return key
 
     def get(self, v_start: float, v_end: float) -> Optional[CacheValue]:
         """Lookup cached FeatureMatrixBundle or ndarray from memory, then disk."""
         key = self.quantize(v_start, v_end)
 
-        # 1. In-memory check
+        # 1. In-memory check (refresh LRU position on hit)
         if key in self.memory_cache:
+            self.memory_cache.move_to_end(key)
             return self.memory_cache[key]
 
         # 2. Disk persistence check (.npz FeatureMatrixBundle preferred, then legacy .npy)
@@ -131,13 +207,13 @@ class WindowFeatureCache:
             npz_p = self._bundle_disk_path(*key)
             if npz_p is not None and npz_p.exists():
                 bundle = self._load_bundle_npz(npz_p)
-                self.memory_cache[key] = bundle
+                self._remember_in_memory(key, bundle)
                 return bundle
 
             npy_p = self._array_disk_path(*key)
             if npy_p is not None and npy_p.exists():
                 matrix = np.load(npy_p)
-                self.memory_cache[key] = matrix
+                self._remember_in_memory(key, matrix)
                 return matrix
 
         return None

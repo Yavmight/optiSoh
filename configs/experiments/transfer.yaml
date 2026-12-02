@@ -8,4 +8,14 @@ pairs:
     test: "oxford"
   - train: "nasa"
     test: "sandia"
+  - train: "sandia_nca"
+    test: "sandia_nmc"
+methods:
+  - "nsga2"
+  - "optuna_tpe"
+  - "random_search"
+  - "lasso_tuned"
+  - "mi_tuned"
+  - "shap_rfe_tuned"
+  - "fixed_default"
 conformal_intervals: [0.90, 0.95]

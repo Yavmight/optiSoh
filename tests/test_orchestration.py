@@ -82,6 +82,29 @@ def test_results_store_rejects_missing_columns(tmp_path):
         store.save_fold("oxford", "nsga2", 42, "cell_1", _preds().drop(columns=["soh_pred"]), _summary())
 
 
+def test_results_store_upsert_retries_windows_permission_error(tmp_path, monkeypatch):
+    """Verify transient Windows PermissionError during os.replace is retried cleanly without data loss."""
+    import os
+
+    store = ResultsStore(tmp_path)
+    real_replace = os.replace
+    attempts = [0]
+
+    def flaky_replace(src, dst):
+        attempts[0] += 1
+        if attempts[0] <= 2:
+            raise PermissionError("Simulated Windows Defender transient lock")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    store.save_fold("oxford", "nsga2", 42, "cell_1", _preds(), _summary(1.75))
+
+    assert attempts[0] >= 3
+    assert store.is_completed("oxford", "nsga2", 42, "cell_1")
+    assert ("oxford", "nsga2", 42, "cell_1") in store.completed_keys()
+    assert list(tmp_path.glob(".tmp_*")) == []
+
+
 @pytest.fixture(scope="module")
 def synthetic_setup():
     cycles = generate_synthetic_battery_dataset(n_cells=6, cycles_per_cell=40).cycles
@@ -306,3 +329,113 @@ def test_parallel_runner_requires_a_picklable_loader(tmp_path):
             budget=2,
             n_jobs=2,
         )
+
+
+def test_worker_thread_pinning_clamps_native_pools():
+    import os
+
+    from optiSoh.orchestration.runner import _THREAD_ENV_VARS, _init_worker_threads
+    from threadpoolctl import threadpool_info
+
+    _init_worker_threads()
+    for var in _THREAD_ENV_VARS:
+        assert os.environ.get(var) == "1"
+    for lib in threadpool_info():
+        assert lib["num_threads"] == 1
+
+
+def test_inner_oof_predictions_isolates_stage1_mask_from_validation_fold():
+    """Canary test: corrupting validation-cell y must not change Stage-1 mask or OOF predictions for that fold."""
+    from optiSoh.orchestration.runner import inner_oof_predictions, select_two_stage_mask
+
+    rng = np.random.default_rng(7)
+    cells = np.repeat(["c0", "c1", "c2", "c3"], 12)
+    X = rng.standard_normal((48, 20))
+    y_clean = 90.0 - 4.0 * X[:, 3] + rng.standard_normal(48) * 0.1
+    hp = {"svr_c": 10.0, "rf_n_estimators": 50, "rf_max_depth": 4, "xgb_learning_rate": 0.05}
+    dummy_mask = np.ones(20, dtype=bool)
+
+    def mask_fn(x_f, y_f, c_f):
+        return select_two_stage_mask("lasso_tuned", 0, x_f, y_f, c_f)
+
+    _, pred_clean, oof_cells = inner_oof_predictions(
+        X, y_clean, cells, dummy_mask, hp, seed=0, n_inner_splits=2, fold_mask_fn=mask_fn
+    )
+
+    # Identify first fold's validation cells and corrupt ONLY those cells' y labels
+    first_val_cell = oof_cells[0]
+    first_fold_val_set = set(oof_cells[:24])
+    assert first_val_cell in first_fold_val_set
+    y_corrupted = y_clean.copy()
+    y_corrupted[np.isin(cells, list(first_fold_val_set))] = 1e6
+
+    _, pred_corrupted, _ = inner_oof_predictions(
+        X, y_corrupted, cells, dummy_mask, hp, seed=0, n_inner_splits=2, fold_mask_fn=mask_fn
+    )
+    # Predictions on the corrupted fold's validation cells must be bit-for-bit identical (0% leakage)
+    np.testing.assert_allclose(pred_clean[:24], pred_corrupted[:24], rtol=1e-12, atol=1e-12)
+
+
+def test_fitness_memoizes_duplicate_decoded_candidates(synthetic_setup, monkeypatch):
+    """Verify repeated candidates snapping to the same (window, mask, hyperparams) reuse memoized costs."""
+    import optiSoh.orchestration.runner as runner_mod
+
+    cycles, train_cells, cache = synthetic_setup
+    real_fit = runner_mod.fit_candidate_pipeline
+    fit_calls = [0]
+
+    def counting_fit(*args, **kwargs):
+        fit_calls[0] += 1
+        return real_fit(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "fit_candidate_pipeline", counting_fit)
+    fn = make_inner_fitness_fn(cycles, train_cells, cache, seed=0, n_inner_splits=2)
+
+    c1 = _candidate(12)
+    c2 = _candidate(12)
+    c2["v_start"] = 3.702  # snaps to the exact same 3.70 V 10 mV grid point as c1
+    c2["v_end"] = 3.998  # snaps to the exact same 4.00 V 10 mV grid point as c1
+
+    out1 = fn(c1)
+    calls_after_first = fit_calls[0]
+    assert calls_after_first == 2
+
+    out2 = fn(c2)
+    assert fit_calls[0] == calls_after_first  # zero extra fits on duplicate snapped candidate
+    np.testing.assert_allclose(out1, out2)
+
+
+def test_run_transfer_experiments_saves_and_resumes(tmp_path):
+    """Verify run_transfer_experiments writes transfer_summary.parquet and skips completed pairs on resume."""
+    from optiSoh.orchestration.runner import run_transfer_experiments
+
+    src_bundle = generate_synthetic_battery_dataset(n_cells=3, cycles_per_cell=12, seed=11)
+    tgt_bundle = generate_synthetic_battery_dataset(n_cells=3, cycles_per_cell=12, seed=22)
+    registry = {"syn_src": src_bundle, "syn_tgt": tgt_bundle}
+    store = ResultsStore(tmp_path)
+
+    df1 = run_transfer_experiments(
+        pairs=[{"train": "syn_src", "test": "syn_tgt"}],
+        store=store,
+        methods=["fixed_default"],
+        seeds=[42],
+        budget=2,
+        bundle_registry=registry,
+    )
+    assert len(df1) == 1
+    assert df1.loc[0, "source_dataset"] == "syn_src"
+    assert df1.loc[0, "target_dataset"] == "syn_tgt"
+    assert np.isfinite(df1.loc[0, "mean_cell_rmse"])
+
+    # Resume must skip already-completed row without recomputing
+    t_before = df1.loc[0, "wall_time_sec"]
+    df2 = run_transfer_experiments(
+        pairs=[{"train": "syn_src", "test": "syn_tgt"}],
+        store=store,
+        methods=["fixed_default"],
+        seeds=[42],
+        budget=2,
+        bundle_registry=registry,
+    )
+    assert len(df2) == 1
+    assert df2.loc[0, "wall_time_sec"] == t_before

@@ -59,6 +59,7 @@ outputs/**
 *.pkl
 *.pt
 *.onnx
+*.zip
 checkpoint/
 
 # Pytest & Coverage
