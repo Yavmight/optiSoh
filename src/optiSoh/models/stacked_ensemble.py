@@ -1,7 +1,9 @@
 """Stacked SOH Regressor: SVR + Random Forest + XGBoost with Ridge meta-learner."""
 
+import json
 import os
 import shutil
+import warnings
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -14,6 +16,7 @@ from sklearn.svm import SVR
 from xgboost import XGBRegressor
 
 _CUDA_AVAILABLE_CACHE: Optional[bool] = None
+_CUPY_MODULE: Any = False  # False = unchecked, None = unavailable, module = verified cupy
 
 
 def _has_nvidia_driver() -> bool:
@@ -28,8 +31,25 @@ def _has_nvidia_driver() -> bool:
     return any(p.exists() for p in driver_paths)
 
 
+def _get_cupy() -> Any:
+    """Return CuPy module if installed and functional on an active CUDA GPU, else None."""
+    global _CUPY_MODULE
+    if _CUPY_MODULE is False:
+        try:
+            import cupy as cp
+
+            if cp.cuda.runtime.getDeviceCount() > 0:
+                _ = cp.zeros(1, dtype=cp.float32)
+                _CUPY_MODULE = cp
+            else:
+                _CUPY_MODULE = None
+        except Exception:
+            _CUPY_MODULE = None
+    return _CUPY_MODULE
+
+
 def is_cuda_available() -> bool:
-    """Probe once per process whether XGBoost can execute hist trees on a CUDA GPU (supports sm_61+ e.g. GTX 1070 Ti)."""
+    """Probe once per process whether XGBoost truly executes hist trees on a CUDA GPU (rejects silent CPU fallback)."""
     global _CUDA_AVAILABLE_CACHE
     if _CUDA_AVAILABLE_CACHE is not None:
         return _CUDA_AVAILABLE_CACHE
@@ -41,9 +61,17 @@ def is_cuda_available() -> bool:
     try:
         X_tiny = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [1.5, 1.5]], dtype=np.float32)
         y_tiny = np.array([0.0, 1.0, 0.5, 1.5], dtype=np.float32)
-        probe = XGBRegressor(n_estimators=1, max_depth=1, tree_method="hist", device="cuda", verbosity=0)
-        probe.fit(X_tiny, y_tiny)
-        _CUDA_AVAILABLE_CACHE = True
+        probe = XGBRegressor(n_estimators=1, max_depth=1, tree_method="hist", device="cuda", verbosity=1)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            probe.fit(X_tiny, y_tiny)
+        fallback_warned = any(
+            "no visible gpu" in str(w.message).lower() or "changed from gpu to cpu" in str(w.message).lower()
+            for w in caught
+        )
+        cfg = json.loads(probe.get_booster().save_config())
+        actual_dev = str(cfg.get("learner", {}).get("generic_param", {}).get("device", "cpu")).lower()
+        _CUDA_AVAILABLE_CACHE = (not fallback_warned) and (actual_dev != "cpu")
     except Exception:
         _CUDA_AVAILABLE_CACHE = False
     return _CUDA_AVAILABLE_CACHE
@@ -66,12 +94,22 @@ def resolve_compute_device(device: str = "auto") -> str:
     return "cuda" if is_cuda_available() else "cpu"
 
 
-def _predict_base_estimator(estimator: Any, X_arr: np.ndarray) -> np.ndarray:
-    """Predict with zero host/device mismatch warnings when XGBRegressor lives on CUDA."""
+def _predict_base_estimator(estimator: Any, X_arr: Any) -> np.ndarray:
+    """Predict with zero device-mismatch DMatrix fallbacks for both GPU CuPy arrays and CPU NumPy arrays."""
     if len(X_arr) == 0:
         return np.empty(0, dtype=np.float64)
     if isinstance(estimator, XGBRegressor):
-        return np.asarray(estimator.get_booster().inplace_predict(X_arr), dtype=np.float64)
+        cp = _get_cupy() if getattr(estimator, "device", "cpu") == "cuda" else None
+        booster = estimator.get_booster()
+        if cp is not None and isinstance(X_arr, cp.ndarray):
+            pred = booster.inplace_predict(X_arr)
+            return np.asarray(cp.asnumpy(pred), dtype=np.float64)
+        X_f32 = np.ascontiguousarray(X_arr, dtype=np.float32)
+        if getattr(estimator, "device", "cpu") == "cuda" and not getattr(estimator, "_cpu_predict_configured_", False):
+            # Predicting small CPU arrays directly on CPU avoids XGBoost's slow DMatrix device-mismatch fallback
+            booster.set_param({"device": "cpu"})
+            estimator._cpu_predict_configured_ = True
+        return np.asarray(booster.inplace_predict(X_f32), dtype=np.float64)
     return np.asarray(estimator.predict(X_arr), dtype=np.float64)
 
 
@@ -351,6 +389,17 @@ class StackedSOHRegressor(BaseEstimator, RegressorMixin):
                 splits = list(cv.split(X, y))
 
         # 2. Generate out-of-fold predictions
+        cp = _get_cupy() if self.device_ == "cuda" else None
+        X_f32 = np.ascontiguousarray(X, dtype=np.float32)
+        y_f32 = np.ascontiguousarray(y, dtype=np.float32)
+        sw_f32 = np.ascontiguousarray(sample_weight, dtype=np.float32) if sample_weight is not None else None
+        if cp is not None:
+            X_gpu = cp.asarray(X_f32)
+            y_gpu = cp.asarray(y_f32)
+            sw_gpu = cp.asarray(sw_f32) if sw_f32 is not None else None
+        else:
+            X_gpu = y_gpu = sw_gpu = None
+
         oof_svrs: List[SVR] = []
         oof_rfs: List[Any] = []
         oof_xgbs: List[XGBRegressor] = []
@@ -360,12 +409,29 @@ class StackedSOHRegressor(BaseEstimator, RegressorMixin):
             sw_tr = sample_weight[train_idx] if sample_weight is not None else None
 
             fold_svr = self._make_svr().fit(X_tr, y_tr, sample_weight=sw_tr)
-            fold_rf = self._make_rf().fit(X_tr, y_tr, sample_weight=sw_tr)
-            fold_xgb = self._make_xgb().fit(X_tr, y_tr, sample_weight=sw_tr)
+            if X_gpu is not None:
+                tr_cp = cp.asarray(train_idx)
+                va_cp = cp.asarray(val_idx)
+                X_tr_tree, y_tr_tree = X_gpu[tr_cp], y_gpu[tr_cp]
+                X_val_tree = X_gpu[va_cp]
+                sw_tr_tree = sw_gpu[tr_cp] if sw_gpu is not None else None
+            else:
+                X_tr_tree, y_tr_tree = X_f32[train_idx], y_f32[train_idx]
+                X_val_tree = X_f32[val_idx]
+                sw_tr_tree = sw_f32[train_idx] if sw_f32 is not None else None
+
+            if self.device_ == "cuda":
+                fold_rf = self._make_rf().fit(X_tr_tree, y_tr_tree, sample_weight=sw_tr_tree)
+                fold_xgb = self._make_xgb().fit(X_tr_tree, y_tr_tree, sample_weight=sw_tr_tree)
+                oof_preds[val_idx, 1] = _predict_base_estimator(fold_rf, X_val_tree)
+                oof_preds[val_idx, 2] = _predict_base_estimator(fold_xgb, X_val_tree)
+            else:
+                fold_rf = self._make_rf().fit(X_tr, y_tr, sample_weight=sw_tr)
+                fold_xgb = self._make_xgb().fit(X_tr_tree, y_tr_tree, sample_weight=sw_tr_tree)
+                oof_preds[val_idx, 1] = _predict_base_estimator(fold_rf, X_val)
+                oof_preds[val_idx, 2] = _predict_base_estimator(fold_xgb, X_val_tree)
 
             oof_preds[val_idx, 0] = _predict_base_estimator(fold_svr, X_val)
-            oof_preds[val_idx, 1] = _predict_base_estimator(fold_rf, X_val)
-            oof_preds[val_idx, 2] = _predict_base_estimator(fold_xgb, X_val)
 
             if not self.refit_base:
                 oof_svrs.append(fold_svr)
@@ -383,8 +449,15 @@ class StackedSOHRegressor(BaseEstimator, RegressorMixin):
             self.oof_rfs_ = []
             self.oof_xgbs_ = []
             self.svr_ = self._make_svr().fit(X, y, sample_weight=sample_weight)
-            self.rf_ = self._make_rf().fit(X, y, sample_weight=sample_weight)
-            self.xgb_ = self._make_xgb().fit(X, y, sample_weight=sample_weight)
+            if self.device_ == "cuda":
+                X_full_tree = X_gpu if X_gpu is not None else X_f32
+                y_full_tree = y_gpu if y_gpu is not None else y_f32
+                sw_full_tree = sw_gpu if X_gpu is not None else sw_f32
+                self.rf_ = self._make_rf().fit(X_full_tree, y_full_tree, sample_weight=sw_full_tree)
+                self.xgb_ = self._make_xgb().fit(X_full_tree, y_full_tree, sample_weight=sw_full_tree)
+            else:
+                self.rf_ = self._make_rf().fit(X, y, sample_weight=sample_weight)
+                self.xgb_ = self._make_xgb().fit(X_f32, y_f32, sample_weight=sw_f32)
         else:
             self._use_oof_bagging_ = True
             self.oof_svrs_ = oof_svrs

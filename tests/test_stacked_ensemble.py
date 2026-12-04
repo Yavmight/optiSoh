@@ -136,3 +136,31 @@ def test_device_resolution_and_inplace_xgb_prediction():
     assert m.device_ == "cpu"
     assert m.predict(X[:4]).shape == (4,)
     assert m.predict(np.empty((0, 5))).shape == (0,)
+
+
+def test_is_cuda_available_rejects_silent_cpu_fallback(monkeypatch):
+    """Ensure is_cuda_available() returns False when XGBoost warns and silently falls back to CPU."""
+    import json
+    import warnings
+
+    import optiSoh.models.stacked_ensemble as se
+
+    class _FakeBooster:
+        def save_config(self):
+            return json.dumps({"learner": {"generic_param": {"device": "cpu"}}})
+
+    class _FakeXGB:
+        def __init__(self, **kwargs):
+            pass
+
+        def fit(self, X, y):
+            warnings.warn("No visible GPU is found, setting device to CPU.", UserWarning)
+            return self
+
+        def get_booster(self):
+            return _FakeBooster()
+
+    monkeypatch.setattr(se, "_CUDA_AVAILABLE_CACHE", None)
+    monkeypatch.setattr(se, "_has_nvidia_driver", lambda: True)
+    monkeypatch.setattr(se, "XGBRegressor", _FakeXGB)
+    assert se.is_cuda_available() is False

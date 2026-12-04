@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import pickle
 import time
@@ -98,6 +99,8 @@ def make_inner_fitness_fn(
     n_inner_splits: int = 4,
     min_cell_coverage: float = DEFAULT_MIN_CELL_COVERAGE,
     device: str = "auto",
+    progress_label: Optional[str] = None,
+    log_every: int = 100,
 ) -> Callable[[dict], np.ndarray]:
     """Build fitness_fn(candidate) -> 4 minimized objectives using cell-disjoint inner CV on training cells only."""
     train_cells = np.asarray(train_cells).astype(str)
@@ -107,6 +110,19 @@ def make_inner_fitness_fn(
     )
     coverage_memo: Dict[tuple, float] = {}
     eval_memo: Dict[tuple, np.ndarray] = {}
+    progress_logger = setup_logger("runner") if progress_label else None
+    t_start = time.perf_counter()
+    stats = {"calls": 0, "memo": 0, "infeas": 0}
+
+    def _tick_progress() -> None:
+        stats["calls"] += 1
+        if progress_logger is not None and log_every > 0 and stats["calls"] % log_every == 0:
+            elapsed = max(time.perf_counter() - t_start, 1e-6)
+            rate = stats["calls"] / elapsed
+            progress_logger.info(
+                f"[{progress_label}] evals={stats['calls']} | {elapsed:.1f}s ({rate:.1f} eval/s, "
+                f"memo={stats['memo']}, infeas={stats['infeas']})"
+            )
 
     def fitness_fn(candidate: dict) -> np.ndarray:
         mask = np.asarray(candidate["feature_mask"], dtype=bool)
@@ -122,6 +138,8 @@ def make_inner_fitness_fn(
             round(float(hp.get("xgb_learning_rate", 0.05)), 6),
         )
         if eval_key in eval_memo:
+            stats["memo"] += 1
+            _tick_progress()
             return eval_memo[eval_key].copy()
 
         # 1. Coverage guard first: cheap, and spares a full training run on unusable windows
@@ -135,6 +153,8 @@ def make_inner_fitness_fn(
         if min_cov + 1e-12 < min_cell_coverage:
             pen = penalized_infeasible_objectives(min_cov, target_coverage=min_cell_coverage, feature_mask=mask)
             eval_memo[eval_key] = pen.copy()
+            stats["infeas"] += 1
+            _tick_progress()
             return pen
 
         # 2. Cached features for ALL cycles of the dataset, then pick rows by cell
@@ -151,6 +171,8 @@ def make_inner_fitness_fn(
             if not tr.any() or not va.any():
                 pen = penalized_infeasible_objectives(min_cov, target_coverage=min_cell_coverage, feature_mask=mask)
                 eval_memo[eval_key] = pen.copy()
+                stats["infeas"] += 1
+                _tick_progress()
                 return pen
 
             pre, model = fit_candidate_pipeline(
@@ -166,6 +188,8 @@ def make_inner_fitness_fn(
         if not cell_rmses:
             pen = penalized_infeasible_objectives(min_cov, target_coverage=min_cell_coverage, feature_mask=mask)
             eval_memo[eval_key] = pen.copy()
+            stats["infeas"] += 1
+            _tick_progress()
             return pen
 
         costs = compute_objectives(
@@ -178,8 +202,11 @@ def make_inner_fitness_fn(
         if not np.all(np.isfinite(costs)):
             pen = penalized_infeasible_objectives(0.0, target_coverage=min_cell_coverage, feature_mask=mask)
             eval_memo[eval_key] = pen.copy()
+            stats["infeas"] += 1
+            _tick_progress()
             return pen
         eval_memo[eval_key] = costs.copy()
+        _tick_progress()
         return costs
 
     return fitness_fn
@@ -324,7 +351,20 @@ def _compute_job_in_worker(payload: dict):
         n_inner_splits=payload["n_inner_splits"],
         device=payload.get("device", "auto"),
     )
-    return runner.compute_job(payload["method"], payload["seed"], payload["train_cells"], payload["test_cells"])
+    fold_id = payload.get("fold_id", "?")
+    runner.logger.info(f"[{payload['dataset_name']}] START fold {fold_id} seed {payload['seed']} {payload['method']}")
+    fitness_fn = make_inner_fitness_fn(
+        cycles,
+        payload["train_cells"],
+        cache,
+        seed=payload["seed"],
+        n_inner_splits=payload["n_inner_splits"],
+        device=runner.device,
+        progress_label=f"{payload['dataset_name']} fold={fold_id} seed={payload['seed']} {payload['method']}",
+    )
+    return runner.compute_job(
+        payload["method"], payload["seed"], payload["train_cells"], payload["test_cells"], fitness_fn=fitness_fn
+    )
 
 
 class ExperimentRunner:
@@ -431,7 +471,7 @@ class ExperimentRunner:
 
     def _run_sequential(self, jobs) -> None:
         fitness_key, fitness_fn = None, None
-        for job in jobs:
+        for idx, job in enumerate(jobs, start=1):
             key = (job["fold_id"], job["seed"])
             if key != fitness_key:  # jobs are ordered fold -> seed -> method, so this is built once per (fold, seed)
                 fitness_fn = make_inner_fitness_fn(
@@ -441,8 +481,13 @@ class ExperimentRunner:
                     seed=job["seed"],
                     n_inner_splits=self.n_inner_splits,
                     device=self.device,
+                    progress_label=f"{self.dataset_name} fold={job['fold_id']} seed={job['seed']}",
                 )
                 fitness_key = key
+            self.logger.info(
+                f"[{self.dataset_name}] START ({idx}/{len(jobs)}) fold {job['fold_id']} "
+                f"seed {job['seed']} {job['method']}"
+            )
             preds, summary = self.compute_job(
                 job["method"], job["seed"], job["train_cells"], job["test_cells"], fitness_fn
             )
@@ -452,7 +497,11 @@ class ExperimentRunner:
         for var in _THREAD_ENV_VARS:
             os.environ[var] = "1"  # inherited by spawned workers AND reinforced via initializer
         failures = []
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker_threads) as pool:
+        pool_kwargs: Dict[str, Any] = {"max_workers": workers, "initializer": _init_worker_threads}
+        if self.device == "cuda":
+            # Linux defaults to 'fork', which crashes CUDA if initialized in parent; 'spawn' creates clean CUDA contexts
+            pool_kwargs["mp_context"] = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(**pool_kwargs) as pool:
             futures = {pool.submit(_compute_job_in_worker, self._payload(job)): job for job in jobs}
             for future in as_completed(futures):
                 job = futures[future]
@@ -476,6 +525,7 @@ class ExperimentRunner:
             "pop_size": self.pop_size,
             "n_inner_splits": self.n_inner_splits,
             "device": self.device,
+            "fold_id": job["fold_id"],
             "method": job["method"],
             "seed": job["seed"],
             "train_cells": job["train_cells"],
